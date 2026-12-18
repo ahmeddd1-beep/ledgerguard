@@ -27,12 +27,18 @@ st.markdown(
     f"""
     <style>
     .stApp {{
-        background-image: linear-gradient(rgba(9, 13, 22, 0.72), rgba(9, 13, 22, 0.80)),
+        background-image: linear-gradient(rgba(9, 13, 22, 0.65), rgba(9, 13, 22, 0.78)),
                           url("data:image/jpeg;base64,{bg_img}");
         background-size: cover;
-        background-position: center;
+        background-position: center 25%;
         background-attachment: fixed;
         color: #e2e8f0;
+    }}
+    header[data-testid="stHeader"] {{
+        background-color: rgba(0, 0, 0, 0) !important;
+    }}
+    section[data-testid="stSidebar"] {{
+        background-color: rgba(9, 13, 22, 0.88) !important;
     }}
     div[data-testid="stMetricValue"] {{
         color: #00f5d4;
@@ -234,4 +240,136 @@ if st.sidebar.button("Execute Offsetting Reversal"):
             st.sidebar.warning(f"Reversal {rev_entry['Entry_ID']} posted!")
             break
 
-# =
+# ==============================================================================
+# 4. Data Cleaning & Forensic Screening Pipeline
+# ==============================================================================
+df_raw = pd.DataFrame(st.session_state.transactions)
+df_clean = df_raw.copy()
+
+duplicate_ids = set(df_raw[df_raw.duplicated(subset=["Entry_ID"], keep=False)]["Entry_ID"])
+
+df_clean.drop_duplicates(inplace=True)
+df_clean.dropna(subset=["Entry_ID", "Amount"], inplace=True)
+df_clean["Date"] = pd.to_datetime(df_clean["Date"])
+df_clean["Vendor"] = df_clean["Vendor"].astype(str).str.strip()
+df_clean["Day_Name"] = df_clean["Date"].dt.day_name()
+df_clean["Leading_Digit"] = df_clean["Amount"].astype(str).str[0].astype(int)
+
+vendor_day_stats = df_clean.groupby(["Vendor", "Date"]).agg(
+    Tx_Count=("Amount", "count"),
+    Day_Total=("Amount", "sum")
+).reset_index()
+
+split_pairs = set(
+    zip(
+        vendor_day_stats[(vendor_day_stats["Tx_Count"] > 1) & (vendor_day_stats["Day_Total"] > APPROVAL_LIMITS[0])]["Vendor"],
+        vendor_day_stats[(vendor_day_stats["Tx_Count"] > 1) & (vendor_day_stats["Day_Total"] > APPROVAL_LIMITS[0])]["Date"]
+    )
+)
+
+mean_amt = df_clean["Amount"].mean()
+std_amt = df_clean["Amount"].std(ddof=1)
+outlier_threshold = mean_amt + (1.5 * std_amt) if pd.notna(std_amt) else mean_amt
+
+statuses, reasons_list, risk_scores = [], [], []
+for _, row in df_clean.iterrows():
+    is_valid, valid_msg = validate_double_entry(row["Debit_Account"], row["Credit_Account"], row["Amount"])
+    ctrl_status, ctrl_msg = check_internal_control(row["Preparer"], row["Approver"], row["Amount"])
+
+    entry_reasons = []
+    score = 0
+
+    if not is_valid:
+        entry_reasons.append(valid_msg)
+        score += 50
+    if ctrl_status == "FLAGGED":
+        entry_reasons.append(ctrl_msg)
+        score += 35
+    elif ctrl_status == "REVIEW":
+        entry_reasons.append(ctrl_msg)
+        score += 15
+    if row["Entry_ID"] in duplicate_ids:
+        entry_reasons.append("Duplicate transaction ID")
+        score += 30
+    if (row["Vendor"], row["Date"]) in split_pairs:
+        entry_reasons.append("Split transaction (Structuring)")
+        score += 35
+    if row["Day_Name"] in ("Friday", "Saturday"):
+        entry_reasons.append(f"Weekend posting ({row['Day_Name']})")
+        score += 15
+    if row["Hour"] < 8 or row["Hour"] > 18:
+        entry_reasons.append("Off-hours posting")
+        score += 20
+    if row["Is_Manual"] and row["Amount"] % 1000 == 0:
+        entry_reasons.append("Round-dollar manual entry")
+        score += 15
+    if row["Amount"] > outlier_threshold:
+        entry_reasons.append(f"Amount outlier (>${outlier_threshold:,.0f})")
+        score += 25
+
+    risk_scores.append(min(score, 100))
+    statuses.append("FLAGGED" if entry_reasons else "CLEAN")
+    reasons_list.append(" | ".join(entry_reasons) if entry_reasons else "Clean")
+
+df_clean["Risk_Score"] = risk_scores
+df_clean["Risk_Status"] = statuses
+df_clean["Audit_Alert_Reason"] = reasons_list
+df_clean["Amount_Tier"] = pd.cut(df_clean["Amount"], bins=[0, 1000, 5000, 1000000], labels=["Low (<=1k)", "Medium (1k-5k)", "High (>5k)"])
+
+max_date = df_clean["Date"].max()
+df_clean["Age_Days"] = (max_date - df_clean["Date"]).dt.days
+df_clean["Aging_Bucket"] = pd.cut(df_clean["Age_Days"], bins=[-1, 30, 60, 10000], labels=["0-30 Days", "31-60 Days", ">60 Days"])
+
+# ==============================================================================
+# 5. Trial Balance & KPIs
+# ==============================================================================
+debit_summary = df_clean.groupby("Debit_Account")["Amount"].sum().reset_index()
+debit_summary.columns = ["Account", "Debit"]
+credit_summary = df_clean.groupby("Credit_Account")["Amount"].sum().reset_index()
+credit_summary.columns = ["Account", "Credit"]
+trial_balance = pd.merge(debit_summary, credit_summary, on="Account", how="outer").fillna(0)
+trial_balance["Type"] = trial_balance["Account"].map(chart_of_accounts)
+
+total_debit = trial_balance["Debit"].sum()
+total_credit = trial_balance["Credit"].sum()
+total_revenue = trial_balance[trial_balance["Type"] == "Revenue"]["Credit"].sum()
+total_cogs = trial_balance[trial_balance["Type"] == "COGS"]["Debit"].sum()
+total_expenses = trial_balance[trial_balance["Type"] == "Expense"]["Debit"].sum()
+net_income = total_revenue - total_cogs - total_expenses
+total_ar = trial_balance[trial_balance["Account"] == "Accounts Receivable"]["Debit"].sum()
+
+flagged_count = (df_clean["Risk_Status"] == "FLAGGED").sum()
+flagged_ratio = (flagged_count / len(df_clean)) * 100 if len(df_clean) > 0 else 0
+
+# ==============================================================================
+# 6. War Room Header & Threat Gauge
+# ==============================================================================
+st.title("LedgerGuard v4.0 // Cyber-Forensic War Room")
+st.caption("SHA-256 Hash-Chained Audit Ledger | Real-Time Red-Team Simulation | Benford & Pareto Analytics")
+
+top_left, top_right = st.columns([2, 1])
+with top_left:
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Debits", f"${total_debit:,.0f}")
+    k2.metric("Total Credits", f"${total_credit:,.0f}")
+    k3.metric("Net Income", f"${net_income:,.0f}")
+    k4.metric("Flagged Alerts", f"{flagged_count} / {len(df_clean)}")
+
+    if total_debit == total_credit:
+        st.success("INTEGRITY VERIFIED: Double-entry Trial Balance is in equilibrium.")
+    else:
+        st.error("CRITICAL BREACH: Trial Balance Imbalance Detected!")
+
+with top_right:
+    fig_gauge = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=round(flagged_ratio, 1),
+        title={"text": "Threat Index (%)"},
+        gauge={
+            "axis": {"range": [0, 100]},
+            "bar": {"color": "#00f5d4"},
+            "steps": [
+                {"range": [0, 25], "color": "#065f46"},
+                {"range": [25, 50], "color": "#92400e"},
+                {"range": [50, 100], "color": "#7f1d1d"},
+                
