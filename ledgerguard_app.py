@@ -410,7 +410,7 @@ with tab1:
 
     with c2:
         st.markdown("### Outlier & Risk Severity Radar")
-                fig_out = px.scatter(
+        fig_out = px.scatter(
             df_clean, x="Date", y="Amount", color="Risk_Status", size="Risk_Score",
             hover_data=["Entry_ID", "Vendor", "Risk_Score", "Audit_Alert_Reason"],
             color_discrete_map={"FLAGGED": "#f72585", "CLEAN": "#00f5d4"},
