@@ -20,7 +20,7 @@ def get_base64(file_path):
     except FileNotFoundError:
         return ""
 
-bg_img = get_base64("Ae037b7fb1c761521e51955f1c1d129a.jpg")
+bg_img = get_base64("ae037b7fb1c761521e51955f1c1d129a.jpg")
 logo_img = get_base64("1797628808107.png")
 
 st.markdown(
