@@ -396,4 +396,5 @@ with tab2:
 
 with tab3:
     status_filter = st.selectbox("Filter Transactions", ["All", "FLAGGED", "CLEAN"])
-    filtered_df = df_clean if 
+        filtered_df = df_clean if status_filter == "All" else df_clean[df_clean["Risk_Status"] == status_filter]
+
