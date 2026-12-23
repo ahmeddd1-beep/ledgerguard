@@ -1,7 +1,10 @@
 import base64
 import hashlib
+import html
 import io
+import json
 import re
+import zipfile
 from datetime import datetime
 import pandas as pd
 import plotly.express as px
@@ -782,6 +785,91 @@ def export_audit_excel(entity_name, auditor_name, source_label, summary, finding
         recs_df.to_excel(writer, sheet_name="Recommendations", index=False)
     return buf.getvalue()
 
+def export_audit_json(entity_name, auditor_name, source_label, summary, findings_df, audited_df):
+    export_cols = [c for c in ["Entry_ID", "Date", "Vendor", "Amount", "Preparer", "Approver", "Hour", "Audit_Risk_Score", "Severity", "Audit_Status", "Findings_Detail"] if c in audited_df.columns]
+    payload = {
+        "report_metadata": {
+            "system": "LedgerGuard v4.0",
+            "entity_name": entity_name,
+            "auditor_name": auditor_name,
+            "source": source_label,
+            **summary
+        },
+        "audit_findings": findings_df.to_dict(orient="records"),
+        "screened_transactions": audited_df[export_cols].to_dict(orient="records"),
+        "sha256_audit_chain": st.session_state.get("audit_chain", [])
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False, default=str).encode("utf-8")
+
+def export_audit_html(entity_name, auditor_name, source_label, summary, findings_df, audited_df):
+    flagged_sub = audited_df[audited_df["Audit_Status"].isin(["FLAGGED", "REVIEW"])].sort_values("Audit_Risk_Score", ascending=False)
+    export_cols = [c for c in ["Entry_ID", "Date", "Vendor", "Amount", "Audit_Risk_Score", "Severity", "Findings_Detail"] if c in audited_df.columns]
+    findings_html = findings_df.to_html(index=False, border=0, classes="tbl")
+    flagged_html = flagged_sub[export_cols].to_html(index=False, border=0, classes="tbl") if not flagged_sub.empty else "<p>No flagged exceptions detected.</p>"
+    recs_html = "".join(f"<li>{html.escape(r)}</li>" for r in summary["recommendations"])
+
+    doc_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LedgerGuard Audit Report - {html.escape(entity_name)}</title>
+<style>
+  body {{ font-family: Arial, sans-serif; background: #0b1120; color: #e2e8f0; margin: 30px; line-height: 1.5; }}
+  .header {{ background: #0f172a; border: 1px solid #00f5d4; padding: 20px; border-radius: 10px; text-align: center; }}
+  h1 {{ color: #00f5d4; margin: 0 0 8px 0; }}
+  h2 {{ color: #38bdf8; border-bottom: 1px solid #334155; padding-bottom: 6px; margin-top: 26px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }}
+  .card {{ background: #1e293b; padding: 14px; border-radius: 8px; border-left: 4px solid #00f5d4; }}
+  .tbl {{ width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }}
+  .tbl th {{ background: #1e293b; color: #00f5d4; text-align: left; padding: 8px; border: 1px solid #334155; }}
+  .tbl td {{ padding: 8px; border: 1px solid #334155; }}
+  .seal {{ font-family: monospace; color: #00f5d4; }}
+</style>
+</head>
+<body>
+  <div class="header">
+    <h1>LEDGERGUARD v4.0 — INTERNATIONAL FORENSIC AUDIT REPORT</h1>
+    <div>{html.escape(summary["standards"])}</div>
+    <p><strong>Entity:</strong> {html.escape(entity_name)} | <strong>Auditor:</strong> {html.escape(auditor_name)} | <strong>Date:</strong> {html.escape(summary["timestamp"])}</p>
+    <p><strong>Opinion:</strong> {html.escape(summary["opinion"])} | <strong>SHA-256 Seal:</strong> <span class="seal">{html.escape(summary["report_seal"])}</span></p>
+  </div>
+  <div class="grid">
+    <div class="card"><strong>Total Records</strong><br>{summary["total_records"]}</div>
+    <div class="card"><strong>Total Volume</strong><br>${summary["total_volume"]:,.2f}</div>
+    <div class="card"><strong>Flagged Exposure</strong><br>${summary["flagged_volume"]:,.2f} ({summary["flag_rate"]}%)</div>
+  </div>
+  <h2>1. Key Audit Findings</h2>
+  {findings_html}
+  <h2>2. Flagged Exceptions Register</h2>
+  {flagged_html}
+  <h2>3. Sector Recommendations</h2>
+  <ol>{recs_html}</ol>
+</body>
+</html>"""
+    return doc_html.encode("utf-8")
+
+def export_audit_zip(entity_name, auditor_name, source_label, summary, findings_df, audited_df, safe_slug, date_stamp):
+    buf = io.BytesIO()
+    prefix = f"Audit_{summary['sector_code']}_{safe_slug}_{date_stamp}"
+    export_cols = [c for c in ["Entry_ID", "Date", "Vendor", "Amount", "Preparer", "Approver", "Hour", "Audit_Risk_Score", "Severity", "Audit_Status", "Findings_Detail"] if c in audited_df.columns]
+
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        if HAS_FPDF:
+            zf.writestr(f"{prefix}.pdf", export_audit_pdf(entity_name, auditor_name, source_label, summary, findings_df, audited_df))
+        if HAS_DOCX:
+            zf.writestr(f"{prefix}.docx", export_audit_docx(entity_name, auditor_name, source_label, summary, findings_df, audited_df))
+        if HAS_OPENPYXL:
+            zf.writestr(f"{prefix}.xlsx", export_audit_excel(entity_name, auditor_name, source_label, summary, findings_df, audited_df))
+        zf.writestr(f"{prefix}_Screened_Data.csv", audited_df[export_cols].to_csv(index=False).encode("utf-8-sig"))
+        zf.writestr(f"{prefix}_Findings.csv", findings_df.to_csv(index=False).encode("utf-8-sig"))
+        zf.writestr(f"{prefix}.json", export_audit_json(entity_name, auditor_name, source_label, summary, findings_df, audited_df))
+        zf.writestr(f"{prefix}.html", export_audit_html(entity_name, auditor_name, source_label, summary, findings_df, audited_df))
+        chain_df = pd.DataFrame(st.session_state.get("audit_chain", []))
+        if not chain_df.empty:
+            zf.writestr(f"{prefix}_SHA256_Chain.csv", chain_df.to_csv(index=False).encode("utf-8-sig"))
+
+    return buf.getvalue()
+
 # ==============================================================================
 # 3. Session State Initialization
 # ==============================================================================
@@ -1357,7 +1445,7 @@ with tab5:
         )
 
 # ------------------------------------------------------------------------------
-# Tab 6: Isolated International Document Audit & Report Generator
+# Tab 6: Isolated International Document Audit & All-Format Export Studio
 # ------------------------------------------------------------------------------
 with tab6:
     st.markdown("### International Multi-Sector Document Audit & Reporting Studio")
@@ -1439,26 +1527,45 @@ with tab6:
             st.dataframe(audited_df[preview_cols], use_container_width=True, hide_index=True)
 
         st.markdown("---")
-        st.markdown("#### Export Official International Audit Report")
+        st.markdown("#### Export Official International Audit Report (مركز التصدير الشامل)")
         ex_c1, ex_c2 = st.columns([1, 2])
         with ex_c1:
             export_format = st.selectbox(
-                "Select Output Report Format (اختر نوع الملف):",
-                ["PDF Report (.pdf)", "Word Document (.docx)", "Excel Audit Workbook (.xlsx)", "CSV Screened Data (.csv)"]
+                "Select Output Report Format (اختر نوع الملف المطلوب):",
+                [
+                    "Complete Audit Bundle - All Formats (.zip)",
+                    "PDF Report (.pdf)",
+                    "Word Document (.docx)",
+                    "Excel Audit Workbook (.xlsx)",
+                    "CSV Screened Data (.csv)",
+                    "Interactive Web Report (.html)",
+                    "Forensic Data Payload (.json)"
+                ]
             )
 
         safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", entity_name).strip("_") or "Entity"
         date_stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        base_name = f"Audit_Report_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}"
 
         with ex_c2:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            if export_format == "PDF Report (.pdf)":
+            if export_format == "Complete Audit Bundle - All Formats (.zip)":
+                zip_bytes = export_audit_zip(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df, safe_slug, date_stamp)
+                st.download_button(
+                    label="📦 Download Complete Audit Package (ZIP: PDF + Word + Excel + CSV + HTML + JSON)",
+                    data=zip_bytes,
+                    file_name=f"{base_name}_ALL_FORMATS.zip",
+                    mime="application/zip",
+                    use_container_width=True
+                )
+
+            elif export_format == "PDF Report (.pdf)":
                 if HAS_FPDF:
                     pdf_bytes = export_audit_pdf(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
                     st.download_button(
-                        label="Download International Audit Report (PDF)",
+                        label="📄 Download International Audit Report (PDF)",
                         data=pdf_bytes,
-                        file_name=f"Audit_Report_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.pdf",
+                        file_name=f"{base_name}.pdf",
                         mime="application/pdf",
                         use_container_width=True
                     )
@@ -1469,9 +1576,9 @@ with tab6:
                 if HAS_DOCX:
                     docx_bytes = export_audit_docx(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
                     st.download_button(
-                        label="Download International Audit Report (Word .docx)",
+                        label="📝 Download International Audit Report (Word .docx)",
                         data=docx_bytes,
-                        file_name=f"Audit_Report_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.docx",
+                        file_name=f"{base_name}.docx",
                         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                         use_container_width=True
                     )
@@ -1482,22 +1589,42 @@ with tab6:
                 if HAS_OPENPYXL:
                     xlsx_bytes = export_audit_excel(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
                     st.download_button(
-                        label="Download Multi-Sheet Audit Workbook (Excel .xlsx)",
+                        label="📊 Download Multi-Sheet Audit Workbook (Excel .xlsx)",
                         data=xlsx_bytes,
-                        file_name=f"Audit_Workbook_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.xlsx",
+                        file_name=f"{base_name}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True
                     )
                 else:
                     st.error("Please add 'openpyxl' to requirements.txt to export Excel workbooks.")
 
+            elif export_format == "Interactive Web Report (.html)":
+                html_bytes = export_audit_html(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
+                st.download_button(
+                    label="🌐 Download Styled Web Report (HTML)",
+                    data=html_bytes,
+                    file_name=f"{base_name}.html",
+                    mime="text/html",
+                    use_container_width=True
+                )
+
+            elif export_format == "Forensic Data Payload (.json)":
+                json_bytes = export_audit_json(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
+                st.download_button(
+                    label="🧩 Download Forensic Audit Payload (JSON)",
+                    data=json_bytes,
+                    file_name=f"{base_name}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
+
             else:
                 export_cols = [c for c in ["Entry_ID", "Date", "Vendor", "Amount", "Preparer", "Approver", "Hour", "Audit_Risk_Score", "Severity", "Audit_Status", "Findings_Detail"] if c in audited_df.columns]
                 csv_bytes = audited_df[export_cols].to_csv(index=False).encode("utf-8-sig")
                 st.download_button(
-                    label="Download Screened Audit Dataset (CSV)",
+                    label="📋 Download Screened Audit Dataset (CSV)",
                     data=csv_bytes,
-                    file_name=f"Audit_Data_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.csv",
+                    file_name=f"{base_name}.csv",
                     mime="text/csv",
                     use_container_width=True
                 )
