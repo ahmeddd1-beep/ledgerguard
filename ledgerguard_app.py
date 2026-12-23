@@ -297,7 +297,7 @@ def extract_records_from_text(lines, source_name):
         re.IGNORECASE
     )
 
-    for idx, raw_line in enumerate(lines, start=1):
+    for raw_line in lines:
         line = re.sub(r"\s+", " ", str(raw_line)).strip()
         if not line or len(line) < 3:
             continue
@@ -309,7 +309,6 @@ def extract_records_from_text(lines, source_name):
             amt = clean_numeric_amount(amt_str)
             if amt is None or amt <= 0:
                 continue
-            # Avoid treating standalone bare years as monetary values
             if 1990 <= amt <= 2035 and "." not in amt_str and "," not in amt_str and "$" not in line:
                 continue
             d_match = date_pattern.search(line)
@@ -471,7 +470,6 @@ def run_international_audit(df_input, sector_key):
     df["Audit_Status"] = statuses
     df["Findings_Detail"] = reasons
 
-    # Benford's Law Conformity (Nigrini MAD Standard)
     actual_dist = df["Leading_Digit"].value_counts(normalize=True).mul(100).to_dict()
     mad_pct = sum(abs(actual_dist.get(d, 0.0) - BENFORD_EXPECTED[d]) for d in range(1, 10)) / 9.0
     mad_val = mad_pct / 100.0
@@ -499,7 +497,6 @@ def run_international_audit(df_input, sector_key):
     else:
         opinion = "ADVERSE - Material Forensic Anomalies & High Fraud Exposure"
 
-    # Build International Audit Findings Matrix (Criteria, Condition, Impact)
     findings_matrix = []
     if not flagged.empty:
         exploded = flagged["Findings_Detail"].str.split(r"\s*\|\s*").explode().value_counts()
@@ -545,23 +542,31 @@ def run_international_audit(df_input, sector_key):
 
 def export_audit_pdf(entity_name, auditor_name, source_label, summary, findings_df, audited_df):
     pdf = FPDF()
+    pdf.set_margins(10, 10, 10)
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
+    usable_w = pdf.w - pdf.l_margin - pdf.r_margin
+
+    def write_wrapped(text, h=6):
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(usable_w, h, safe_pdf_text(text))
+        pdf.set_x(pdf.l_margin)
 
     # Header Banner
     pdf.set_fill_color(9, 13, 22)
     pdf.set_text_color(0, 245, 212)
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 12, "LEDGERGUARD v4.0 - INTERNATIONAL FORENSIC AUDIT REPORT", ln=True, align="C", fill=True)
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.cell(usable_w, 12, "LEDGERGUARD v4.0 - INTERNATIONAL FORENSIC AUDIT REPORT", ln=1, align="C", fill=True)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(226, 232, 240)
-    pdf.cell(0, 6, safe_pdf_text(f"Standards Applied: {summary['standards']}"), ln=True, align="C", fill=True)
+    pdf.cell(usable_w, 6, safe_pdf_text(f"Standards Applied: {summary['standards']}"), ln=1, align="C", fill=True)
     pdf.ln(5)
 
     # 1. Engagement Metadata
+    pdf.set_x(pdf.l_margin)
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, "1. ENGAGEMENT METADATA & AUDIT OPINION", ln=True)
+    pdf.cell(usable_w, 8, "1. ENGAGEMENT METADATA & AUDIT OPINION", ln=1)
     pdf.set_font("Helvetica", "", 10)
     meta_lines = [
         f"Report Reference: LG-{summary['sector_code']}-{summary['report_seal'][:8]}",
@@ -572,12 +577,13 @@ def export_audit_pdf(entity_name, auditor_name, source_label, summary, findings_
         f"INDEPENDENT AUDIT OPINION: {summary['opinion']}"
     ]
     for line in meta_lines:
-        pdf.multi_cell(0, 6, safe_pdf_text(line))
+        write_wrapped(line, h=6)
     pdf.ln(3)
 
     # 2. Quantitative Executive Summary
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, "2. QUANTITATIVE FORENSIC SUMMARY & BENFORD CONFORMITY", ln=True)
+    pdf.cell(usable_w, 8, "2. QUANTITATIVE FORENSIC SUMMARY & BENFORD CONFORMITY", ln=1)
     pdf.set_font("Helvetica", "", 10)
     kpis = [
         ("Total Records Screened", str(summary["total_records"])),
@@ -589,37 +595,41 @@ def export_audit_pdf(entity_name, auditor_name, source_label, summary, findings_
     ]
     pdf.set_fill_color(241, 245, 249)
     for label, val in kpis:
+        pdf.set_x(pdf.l_margin)
         pdf.cell(75, 7, safe_pdf_text(label), border=1, fill=True)
-        pdf.cell(115, 7, safe_pdf_text(val), border=1, ln=True)
+        pdf.cell(115, 7, safe_pdf_text(val), border=1, ln=1)
     pdf.ln(4)
 
     # 3. Audit Findings Matrix
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, "3. KEY AUDIT FINDINGS (CONDITION, CRITERIA & IMPACT)", ln=True)
+    pdf.cell(usable_w, 8, "3. KEY AUDIT FINDINGS (CONDITION, CRITERIA & IMPACT)", ln=1)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_fill_color(15, 23, 42)
     pdf.set_text_color(255, 255, 255)
     pdf.cell(20, 7, "ID", border=1, fill=True)
     pdf.cell(24, 7, "Severity", border=1, fill=True)
     pdf.cell(96, 7, "Condition Observed", border=1, fill=True)
-    pdf.cell(50, 7, "Impact", border=1, ln=True, fill=True)
+    pdf.cell(50, 7, "Impact", border=1, ln=1, fill=True)
 
     pdf.set_font("Helvetica", "", 8)
     pdf.set_text_color(15, 23, 42)
     for _, frow in findings_df.head(15).iterrows():
+        pdf.set_x(pdf.l_margin)
         pdf.cell(20, 7, safe_pdf_text(frow["Finding_ID"]), border=1)
         pdf.cell(24, 7, safe_pdf_text(frow["Severity"]), border=1)
         pdf.cell(96, 7, safe_pdf_text(str(frow["Condition"])[:56]), border=1)
-        pdf.cell(50, 7, safe_pdf_text(str(frow["Impact"])[:28]), border=1, ln=True)
+        pdf.cell(50, 7, safe_pdf_text(str(frow["Impact"])[:28]), border=1, ln=1)
     pdf.ln(4)
 
     # 4. Flagged Exceptions Register
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, "4. FLAGGED TRANSACTIONS & EXCEPTIONS REGISTER (TOP 25)", ln=True)
+    pdf.cell(usable_w, 8, "4. FLAGGED TRANSACTIONS & EXCEPTIONS REGISTER (TOP 25)", ln=1)
     flagged_sub = audited_df[audited_df["Audit_Status"].isin(["FLAGGED", "REVIEW"])].sort_values("Audit_Risk_Score", ascending=False).head(25)
     if flagged_sub.empty:
         pdf.set_font("Helvetica", "", 10)
-        pdf.cell(0, 7, "No flagged exceptions detected within the screened population.", ln=True)
+        pdf.cell(usable_w, 7, "No flagged exceptions detected within the screened population.", ln=1)
     else:
         pdf.set_font("Helvetica", "B", 8)
         pdf.set_fill_color(15, 23, 42)
@@ -629,30 +639,33 @@ def export_audit_pdf(entity_name, auditor_name, source_label, summary, findings_
         pdf.cell(38, 7, "Vendor / Record", border=1, fill=True)
         pdf.cell(24, 7, "Amount ($)", border=1, fill=True)
         pdf.cell(16, 7, "Score", border=1, fill=True)
-        pdf.cell(66, 7, "Audit Exception Reason", border=1, ln=True, fill=True)
+        pdf.cell(66, 7, "Audit Exception Reason", border=1, ln=1, fill=True)
 
         pdf.set_font("Helvetica", "", 7.5)
         pdf.set_text_color(15, 23, 42)
         for _, row in flagged_sub.iterrows():
+            pdf.set_x(pdf.l_margin)
             pdf.cell(24, 6, safe_pdf_text(str(row["Entry_ID"])[:14]), border=1)
             pdf.cell(22, 6, safe_pdf_text(str(row["Date"])[:10]), border=1)
             pdf.cell(38, 6, safe_pdf_text(str(row["Vendor"])[:22]), border=1)
             pdf.cell(24, 6, safe_pdf_text(f"{row['Amount']:,.2f}"), border=1)
             pdf.cell(16, 6, safe_pdf_text(f"{row['Audit_Risk_Score']}/100"), border=1)
-            pdf.cell(66, 6, safe_pdf_text(str(row["Findings_Detail"])[:42]), border=1, ln=True)
+            pdf.cell(66, 6, safe_pdf_text(str(row["Findings_Detail"])[:42]), border=1, ln=1)
     pdf.ln(4)
 
     # 5. Management Recommendations
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, "5. MANAGEMENT RECOMMENDATIONS & REMEDIATION PLAN", ln=True)
+    pdf.cell(usable_w, 8, "5. MANAGEMENT RECOMMENDATIONS & REMEDIATION PLAN", ln=1)
     pdf.set_font("Helvetica", "", 9.5)
     for i, rec in enumerate(summary["recommendations"], start=1):
-        pdf.multi_cell(0, 6, safe_pdf_text(f"{i}. {rec}"))
+        write_wrapped(f"{i}. {rec}", h=6)
 
     pdf.ln(4)
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "I", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(0, 6, safe_pdf_text(f"Generated by LedgerGuard v4.0 Cyber-Forensic War Room | Integrity Seal: {summary['report_seal']}"), ln=True, align="C")
+    pdf.cell(usable_w, 6, safe_pdf_text(f"Generated by LedgerGuard v4.0 Cyber-Forensic War Room | Integrity Seal: {summary['report_seal']}"), ln=1, align="C")
 
     try:
         out = pdf.output()
@@ -890,7 +903,9 @@ df_clean.dropna(subset=["Entry_ID", "Amount"], inplace=True)
 df_clean["Date"] = pd.to_datetime(df_clean["Date"])
 df_clean["Vendor"] = df_clean["Vendor"].astype(str).str.strip()
 df_clean["Day_Name"] = df_clean["Date"].dt.day_name()
-df_clean["Leading_Digit"] = df_clean["Amount"].astype(str).str[0].astype(int)
+df_clean["Leading_Digit"] = df_clean["Amount"].apply(
+    lambda x: int(re.search(r"[1-9]", f"{abs(float(x)):.2f}").group(0)) if re.search(r"[1-9]", f"{abs(float(x)):.2f}") else 1
+)
 
 vendor_day_stats = df_clean.groupby(["Vendor", "Date"]).agg(
     Tx_Count=("Amount", "count"),
@@ -1019,7 +1034,7 @@ with top_right:
     st.plotly_chart(fig_gauge, use_container_width=True)
 
 # ==============================================================================
-# 7. War Room Tabs (Original 5 Tabs + New Tab 6 Isolated)
+# 7. War Room Tabs (Original 5 Tabs + Isolated Tab 6)
 # ==============================================================================
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "Forensic Intel",
@@ -1392,7 +1407,6 @@ with tab6:
     if not target_df.empty:
         audited_df, findings_df, audit_summary = run_international_audit(target_df, selected_sector)
 
-        # Log audit seal once per unique dataset/sector run
         audit_run_key = f"{source_desc}|{selected_sector}|{audit_summary['report_seal']}"
         if st.session_state.get("last_intl_audit_key") != audit_run_key:
             append_audit_event(
@@ -1401,7 +1415,6 @@ with tab6:
             )
             st.session_state["last_intl_audit_key"] = audit_run_key
 
-        # Audit Opinion Banner
         if "UNQUALIFIED" in audit_summary["opinion"]:
             st.success(f"**Independent Audit Opinion:** {audit_summary['opinion']}")
         elif "QUALIFIED" in audit_summary["opinion"]:
@@ -1409,7 +1422,6 @@ with tab6:
         else:
             st.error(f"**Independent Audit Opinion:** {audit_summary['opinion']}")
 
-        # KPI Row
         ak1, ak2, ak3, ak4, ak5 = st.columns(5)
         ak1.metric("Records Audited", audit_summary["total_records"])
         ak2.metric("Total Volume", f"${audit_summary['total_volume']:,.0f}")
@@ -1419,7 +1431,6 @@ with tab6:
 
         st.caption(f"Benford Conformity (Nigrini Standard): **{audit_summary['benford_rating']}** | SHA-256 Report Seal: `{audit_summary['report_seal']}`")
 
-        # Findings & Screened Preview
         st.markdown("#### Structured International Audit Findings")
         st.dataframe(findings_df, use_container_width=True, hide_index=True)
 
@@ -1427,7 +1438,6 @@ with tab6:
             preview_cols = [c for c in ["Entry_ID", "Date", "Vendor", "Amount", "Audit_Risk_Score", "Severity", "Audit_Status", "Findings_Detail"] if c in audited_df.columns]
             st.dataframe(audited_df[preview_cols], use_container_width=True, hide_index=True)
 
-        # Export Studio (User Chooses File Type)
         st.markdown("---")
         st.markdown("#### Export Official International Audit Report")
         ex_c1, ex_c2 = st.columns([1, 2])
@@ -1458,4 +1468,36 @@ with tab6:
             elif export_format == "Word Document (.docx)":
                 if HAS_DOCX:
                     docx_bytes = export_audit_docx(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
-                    st.
+                    st.download_button(
+                        label="Download International Audit Report (Word .docx)",
+                        data=docx_bytes,
+                        file_name=f"Audit_Report_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        use_container_width=True
+                    )
+                else:
+                    st.error("Please add 'python-docx' to requirements.txt to export Word reports.")
+
+            elif export_format == "Excel Audit Workbook (.xlsx)":
+                if HAS_OPENPYXL:
+                    xlsx_bytes = export_audit_excel(entity_name, auditor_name, source_desc, audit_summary, findings_df, audited_df)
+                    st.download_button(
+                        label="Download Multi-Sheet Audit Workbook (Excel .xlsx)",
+                        data=xlsx_bytes,
+                        file_name=f"Audit_Workbook_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True
+                    )
+                else:
+                    st.error("Please add 'openpyxl' to requirements.txt to export Excel workbooks.")
+
+            else:
+                export_cols = [c for c in ["Entry_ID", "Date", "Vendor", "Amount", "Preparer", "Approver", "Hour", "Audit_Risk_Score", "Severity", "Audit_Status", "Findings_Detail"] if c in audited_df.columns]
+                csv_bytes = audited_df[export_cols].to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    label="Download Screened Audit Dataset (CSV)",
+                    data=csv_bytes,
+                    file_name=f"Audit_Data_{audit_summary['sector_code']}_{safe_slug}_{date_stamp}.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
